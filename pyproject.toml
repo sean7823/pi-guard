@@ -1,17 +1,27 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pi-guard"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Minimal prompt injection detector (Python)"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = []
 authors = [{ name = "pi-guard" }]
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
 
 [tool.setuptools]
 packages = ["pi_guard"]
 package-dir = {"" = "python"}
+
+[tool.setuptools.dynamic]
+version = { attr = "pi_guard.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
