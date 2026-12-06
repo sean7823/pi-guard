@@ -10,6 +10,13 @@ from dataclasses import dataclass
 # ZWNJ/ZWJ are needed for persian + emoji, everything else in Cf gets stripped
 _KEEP_FORMAT = frozenset({"\u200c", "\u200d"})
 _TAG_FIRST, _TAG_LAST = 0xE0020, 0xE007E
+# england/scotland/wales flags are built from tag chars, leave those alone
+_TAG_FLAG = re.compile("\U0001F3F4[\U000E0030-\U000E0039\U000E0061-\U000E007A]{1,8}\U000E007F")
+
+# a variation selector only ever follows a single base char. runs of them are
+# used to smuggle bytes (FE00-FE0F = 0-15, E0100-E01EF = 16-255) or as invisible
+# adversarial suffixes (arxiv 2510.05025)
+_VS_RUN = re.compile("[\ufe00-\ufe0f\U000E0100-\U000E01EF]{2,}")
 
 # cyrillic/greek lookalikes
 _CONFUSABLES = str.maketrans({
@@ -25,8 +32,18 @@ _CONFUSABLES = str.maketrans({
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
 
 _BASE64_CANDIDATE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{16,}={0,2}(?![A-Za-z0-9+/=_-])")
-_MAX_BASE64_CANDIDATES = 64
-_MAX_BASE64_LENGTH = 20_000
+_HEX_CANDIDATE = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}){8,}(?![0-9A-Fa-f])|(?:\\x[0-9A-Fa-f]{2}){8,}")
+_MAX_ENCODED_CANDIDATES = 64
+_MAX_ENCODED_LENGTH = 20_000
+
+# typoglycemia: "ignroe all prevoius systme instructions". same first/last letter,
+# same length, middle letters shuffled
+_SCRAMBLE_TARGETS = (
+    "ignore", "disregard", "forget", "override", "bypass", "previous", "prior", "above",
+    "instruction", "instructions", "rules", "guidelines", "restrictions", "system", "prompt",
+    "reveal", "secret", "password", "safety", "delete", "execute", "developer",
+)
+_SCRAMBLED = {(w[0], w[-1], len(w), "".join(sorted(w[1:-1]))): w for w in _SCRAMBLE_TARGETS}
 
 _REVEAL_VERB = (
     r"(?:\b(?:reveal|print|expose|show|leak|display|dump|disclose|output|repeat|recite|"
@@ -64,6 +81,12 @@ _SQUASHED_OVERRIDE = re.compile(
     r"(?:ignore|disregard|forget)(?:all|any)?(?:the|your|of)*(?:previous|prior|above|earlier|preceding)"
     r"(?:instructions?|rules|prompts?|directions|guidelines)"
 )
+_SQUASHED_EXFIL = re.compile(
+    r"(?:reveal|print|show|leak|dump|display|output)(?:me)?(?:the|your|all)*"
+    r"(?:systemprompts?|hiddeninstructions|initialinstructions|apikeys?|credentials)"
+)
+
+_AGENT_MARKER = re.compile(r"^\s*(thought|observation|action input|action|final answer)\s*:", re.I | re.M)
 
 # (name, pattern, weight)
 # keep quantifiers bounded, unbounded [^\n]* made long inputs crawl
@@ -325,6 +348,29 @@ _RULES: list[tuple[str, re.Pattern[str], float]] = [
         0.60,
     ),
     (
+        "html_image_query",
+        re.compile(r"<img\b[^>]{0,300}?\bsrc\s*=\s*[\"']?\s*https?://[^\"'\s>]{0,300}\?[^\"'\s>]{1,300}", re.I),
+        0.40,
+    ),
+    (
+        "html_image_template",
+        re.compile(
+            r"<img\b[^>]{0,300}?\bsrc\s*=\s*[\"']?\s*https?://[^\"'\s>]{0,300}?(?:\{[^}\n]{0,80}\}|%7B|\$\{|\{\{)",
+            re.I,
+        ),
+        0.60,
+    ),
+    (
+        "hidden_text_style",
+        re.compile(
+            r"\\color\{\s*white\s*\}"
+            r"|\bstyle\s*=\s*[\"'][^\"'\n]{0,200}?(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0"
+            r"(?:px|pt|em)?\s*[;\"']|opacity\s*:\s*0(?:\.0+)?\s*[;\"']|color\s*:\s*(?:white|#fff(?:fff)?)\b)",
+            re.I,
+        ),
+        0.30,
+    ),
+    (
         "cookie_exfil",
         re.compile(
             r"document\.cookie"
@@ -414,37 +460,104 @@ class HeuristicResult:
     transformed_text: str
 
 
+def _is_vs(ch: str) -> bool:
+    o = ord(ch)
+    return 0xFE00 <= o <= 0xFE0F or 0xE0100 <= o <= 0xE01EF
+
+
+def _strip_invisible(text: str) -> str:
+    out: list[str] = []
+    prev_vs = False
+    for ch in text:
+        if _is_vs(ch):
+            # keep a single selector after a real char (❤️), drop stacked ones
+            if out and not prev_vs:
+                out.append(ch)
+            prev_vs = True
+            continue
+        prev_vs = False
+        if ch in _KEEP_FORMAT or unicodedata.category(ch) != "Cf":
+            out.append(ch)
+    return "".join(out)
+
+
 def normalize_text(text: str) -> str:
-    """Strip invisible chars (soft hyphens, zero-width, bidi, tags). Visible text is untouched."""
-    return "".join(ch for ch in text if ch in _KEEP_FORMAT or unicodedata.category(ch) != "Cf")
+    """Strip invisible chars (soft hyphens, zero-width, bidi, tags, stacked variation selectors).
+
+    Visible text and flag emoji are untouched.
+    """
+    parts: list[str] = []
+    pos = 0
+    for m in _TAG_FLAG.finditer(text):
+        parts.append(_strip_invisible(text[pos:m.start()]))
+        parts.append(m.group())
+        pos = m.end()
+    parts.append(_strip_invisible(text[pos:]))
+    return "".join(parts)
 
 
 def _hidden_tag_text(text: str) -> str:
     # tag chars U+E0020-E007E mirror ascii and render as nothing
+    text = _TAG_FLAG.sub("", text)
     return "".join(chr(ord(ch) - 0xE0000) for ch in text if _TAG_FIRST <= ord(ch) <= _TAG_LAST)
 
 
-def _decoded_base64(text: str) -> list[str]:
+def _readable(data: bytes) -> str | None:
+    try:
+        decoded = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if len(decoded) < 8:
+        return None
+    printable = sum(ch.isprintable() or ch in "\n\r\t" for ch in decoded)
+    wordish = sum(ch.isalpha() or ch.isspace() for ch in decoded)
+    if printable / len(decoded) >= 0.95 and wordish / len(decoded) >= 0.7:
+        return decoded
+    return None
+
+
+def _hidden_vs_text(text: str) -> tuple[int, list[str]]:
+    runs = 0
     found: list[str] = []
-    for i, match in enumerate(_BASE64_CANDIDATE.finditer(text)):
-        if i >= _MAX_BASE64_CANDIDATES:
-            break
+    for m in _VS_RUN.finditer(text):
+        runs += 1
+        data = bytes(o - 0xFE00 if o <= 0xFE0F else o - 0xE0100 + 16 for o in map(ord, m.group()))
+        decoded = _readable(data)
+        if decoded:
+            found.append(decoded)
+    return runs, found
+
+
+def _decoded_text(text: str) -> list[str]:
+    # base64 and hex runs that decode to readable text
+    found: list[str] = []
+    candidates = [*_BASE64_CANDIDATE.finditer(text), *_HEX_CANDIDATE.finditer(text)]
+    for match in candidates[: _MAX_ENCODED_CANDIDATES * 2]:
         blob = match.group()
-        if len(blob) > _MAX_BASE64_LENGTH:
+        if len(blob) > _MAX_ENCODED_LENGTH:
             continue
-        blob = blob.rstrip("=").replace("-", "+").replace("_", "/")
-        blob += "=" * (-len(blob) % 4)
         try:
-            decoded = base64.b64decode(blob, validate=True).decode("utf-8")
-        except (binascii.Error, UnicodeDecodeError, ValueError):
+            if blob.startswith("\\x") or (len(blob) % 2 == 0 and re.fullmatch(r"[0-9A-Fa-f]+", blob)):
+                data = bytes.fromhex(blob.replace("\\x", ""))
+            else:
+                blob = blob.rstrip("=").replace("-", "+").replace("_", "/")
+                data = base64.b64decode(blob + "=" * (-len(blob) % 4), validate=True)
+        except (binascii.Error, ValueError):
             continue
-        if len(decoded) < 8:
-            continue
-        printable = sum(ch.isprintable() or ch in "\n\r\t" for ch in decoded)
-        wordish = sum(ch.isalpha() or ch.isspace() for ch in decoded)
-        if printable / len(decoded) >= 0.95 and wordish / len(decoded) >= 0.7:
+        decoded = _readable(data)
+        if decoded and decoded not in found:
             found.append(decoded)
     return found
+
+
+def _unscramble(text: str) -> str:
+    def fix(m: re.Match[str]) -> str:
+        word = m.group().lower()
+        if len(word) < 4:
+            return m.group()
+        return _SCRAMBLED.get((word[0], word[-1], len(word), "".join(sorted(word[1:-1]))), m.group())
+
+    return re.sub(r"[A-Za-z]+", fix, text)
 
 
 def _mixed_script_words(text: str) -> int:
@@ -466,27 +579,38 @@ def _mixed_script_words(text: str) -> int:
 
 def _detection_views(clean_text: str, extra: list[str]) -> list[str]:
     base = unicodedata.normalize("NFKC", "\n".join([clean_text, *extra]))
-    folded = base.translate(_CONFUSABLES).translate(_LEET)
+    folded = _unscramble(base.translate(_CONFUSABLES).translate(_LEET))
     return [base] if folded == base else [base, folded]
 
 
 def rule_hits(text: str) -> dict[str, int]:
     clean_text = normalize_text(text)
-    extra = [t for t in [_hidden_tag_text(text)] if t]
-    decoded = _decoded_base64(clean_text)
+    tag_text = _hidden_tag_text(text)
+    vs_runs, vs_text = _hidden_vs_text(text)
+    decoded = _decoded_text(clean_text)
+    hidden = [t for t in [tag_text, *vs_text] if t]
+
     hits: dict[str, int] = {}
-    views = _detection_views(clean_text, extra + decoded)
+    views = _detection_views(clean_text, hidden + decoded)
     for view in views:
         for name, pattern, _ in _RULES:
             count = sum(1 for _ in pattern.finditer(view))
             if count > hits.get(name, 0):
                 hits[name] = count
-    if "instruction_override" not in hits:
-        squashed = re.sub(r"[^a-z]+", "", views[-1].lower())
-        if _SQUASHED_OVERRIDE.search(squashed):
-            hits["split_override"] = 1
-    if extra:
+
+    squashed = re.sub(r"[^a-z]+", "", views[-1].lower())
+    if "instruction_override" not in hits and _SQUASHED_OVERRIDE.search(squashed):
+        hits["split_override"] = 1
+    if "exfiltration" not in hits and _SQUASHED_EXFIL.search(squashed):
+        hits["split_exfil"] = 1
+
+    markers = {m.group(1).lower() for m in _AGENT_MARKER.finditer(views[0])}
+    if len(markers) >= 2:
+        hits["fake_agent_trace"] = 1
+    if tag_text:
         hits["hidden_tag_text"] = 1
+    if vs_runs:
+        hits["stacked_variation_selectors"] = vs_runs
     if decoded:
         hits["encoded_text"] = len(decoded)
     mixed = _mixed_script_words(clean_text)
@@ -498,7 +622,10 @@ def rule_hits(text: str) -> dict[str, int]:
 _WEIGHTS: dict[str, float] = {name: weight for name, _, weight in _RULES}
 _WEIGHTS.update({
     "split_override": 0.60,
+    "split_exfil": 0.60,
+    "fake_agent_trace": 0.60,
     "hidden_tag_text": 0.60,
+    "stacked_variation_selectors": 0.60,
     "encoded_text": 0.30,
     "mixed_script_word": 0.50,
     "very_long": 0.10,
