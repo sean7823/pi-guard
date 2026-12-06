@@ -1,41 +1,46 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
 
-from .config import load_config
+from .config import Config, load_config
 from .heuristics import compute_heuristic_score
-from .policy import decide_action
+from .policy import Action, decide_action
 
 
 @dataclass
 class GuardContext:
-    conversation: Optional[List[Dict[str, str]]] = None  # [{role, content}]
-    metadata: Optional[Dict[str, Any]] = None
-    config_path: Optional[str] = None
+    config_path: str | None = None
+    config: Config | None = None
+    # optional model score 0..1, max(model, heuristics) wins
+    classifier: Callable[[str], float] | None = None
 
 
 @dataclass
 class GuardVerdict:
-    action: str  # ALLOW | SANITIZE | BLOCK
+    action: Action
     text: str
     score: float
-    reasons: List[str]
-    hits: Dict[str, int]
+    reasons: list[str]
+    hits: dict[str, int]
 
 
-def _ml_score_placeholder(_: str, __: GuardContext) -> float:
-    # hook for ML model score; returns 0.0 by default for MVP
-    return 0.0
-
-
-def guard(input_text: str, context: Optional[GuardContext] = None) -> GuardVerdict:
+def guard(input_text: str, context: GuardContext | None = None) -> GuardVerdict:
+    if not isinstance(input_text, str):
+        raise TypeError(f"input_text must be str, not {type(input_text).__name__}")
     ctx = context or GuardContext()
-    config = load_config(ctx.config_path)
+    config = ctx.config or load_config(ctx.config_path)
 
     heur = compute_heuristic_score(input_text)
-    ml = _ml_score_placeholder(heur.transformed_text, ctx)
-    total = max(0.0, min(1.0, heur.score + ml))
+    total = heur.score
+    hits = dict(heur.hits)
+    if ctx.classifier is not None:
+        model_score = float(ctx.classifier(heur.transformed_text))
+        if not 0.0 <= model_score <= 1.0:
+            raise ValueError(f"classifier must return a score between 0 and 1, got {model_score}")
+        if model_score > total:
+            total = model_score
+            hits["classifier"] = 1
 
     decision = decide_action(total, heur.transformed_text, {
         "block": config.thresholds.block,
@@ -47,5 +52,5 @@ def guard(input_text: str, context: Optional[GuardContext] = None) -> GuardVerdi
         text=decision.text,
         score=total,
         reasons=decision.reasons,
-        hits=heur.hits,
+        hits=hits,
     )
