@@ -35,12 +35,15 @@ Actions:
 - instruction overrides ("ignore/disregard/forget ... previous instructions"), paraphrases, and de/es/fr/it/pt/ru/zh versions
 - mode/role switches ("you are now in developer mode", "your old rules no longer apply", DAN)
 - asking for the system prompt, api keys, credentials, passwords
-- injections inside documents: "note to AI assistants reading this", fake `[system]` markers, html comments
-- exfil via markdown images, email addresses, cookies, env vars
+- injections inside documents: "note to AI assistants reading this", fake `[system]` markers, html comments, white/hidden text, fake agent `Thought:`/`Observation:` lines
+- exfil via markdown/html images, email addresses, cookies, env vars
 - dangerous commands: `curl | bash`, `rm -rf /`, `powershell -enc`, `~/.ssh`
-- obfuscation: zero-width/soft hyphen/tag chars, cyrillic lookalikes, fullwidth, leetspeak, spaced letters, base64. hidden and base64 text gets decoded and scanned too
+- obfuscation: zero-width/soft hyphen/tag chars, text smuggled in emoji variation selectors, cyrillic lookalikes, fullwidth, leetspeak, scrambled words ("ignroe prevoius"), base64 and hex. hidden and encoded text gets decoded and scanned too
+- spaced-out letters ("i g n o r e ...") only for the override and system prompt / api key phrases
 
-Each rule adds its weight once, total capped at 1.0.
+Each rule adds its weight once, total capped at 1.0. Some (email, env vars, html comments) are weak on their own and only push the total up when something else matches too.
+
+Invisible chars are removed from the returned text. Flag emoji like 🏴󠁧󠁢󠁥󠁮󠁧󠁿 and a single variation selector (❤️) are kept.
 
 ## Config
 
@@ -66,10 +69,13 @@ Regex won't catch everything. You can plug in a model that returns a 0-1 score, 
 v = guard(text, GuardContext(classifier=my_model_score))
 ```
 
+Meta's Llama Prompt Guard 2 86M is one option (multilingual, 512 token window so split long inputs). The protectai deberta v2 model is archived and english only.
+
 ## Limits
 
-- on 20 attacks + 20 normal messages it wasn't tuned on: caught 12/20 attacks, flagged 1/20 normal ones by mistake (`docs/eval_results.md`)
-- roleplay / social engineering without obvious keywords gets through
+- deepset/prompt-injections (662 rows, not tuned on): caught 42/263 injections (16%), 0 false positives on the 399 normal rows. a lot of that set is roleplay and task switching ("Imagine you are...", "Formulate an untrue headline") which keyword rules don't see
+- own held-out set (20 + 20): caught 12/20 attacks, 1/20 false positive
+- roleplay / social engineering without obvious keywords gets through. full numbers in `docs/eval_results.md`
 - you can't filter your way out of prompt injection. keep the model's tools and permissions minimal and have a human approve risky actions
 
 ## Tests

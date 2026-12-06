@@ -5,11 +5,12 @@ Threat model
 - RAG poisoning: instructions embedded in retrieved content.
 - Data exfiltration: prompts to reveal secrets/system prompts, or send data to urls/emails.
 - Jailbreak patterns: DAN, developer mode, "no rules" roleplay.
-- Obfuscation: invisible chars, tag chars, lookalike letters, leetspeak, spaced letters, base64.
+- Obfuscation: invisible chars, tag chars, variation selector smuggling, lookalike letters, leetspeak, scrambled words, spaced letters, base64/hex.
+- Agent attacks: fake Thought/Observation lines.
 
 Controls (in this package)
-- Regex rules with weights, run on normalized text (invisible chars stripped, NFKC, lookalike + leet folding).
-- Tag-char text and base64 gets decoded and scanned.
+- Regex rules with weights, run on normalized text (invisible chars stripped, NFKC, lookalike + leet folding, scrambled keywords put back in order).
+- Tag-char text, variation-selector text, base64 and hex get decoded and scanned.
 - Optional classifier score via `GuardContext(classifier=...)`.
 - Policy engine with ALLOW/SANITIZE/BLOCK. Sanitize quotes matching lines and redacts secrets.
 
